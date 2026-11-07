@@ -10,6 +10,11 @@ class CoreConfig:
     resamples_per_case: int = 20     # generated cases per real case (they share its signal and attributes)
     test_share: float = 0.3          # share of REAL cases in the test split (never mixed with train)
     seed: int = 0
+    grid: str = "readings"           # where a METHOD may decide (presbench/grid.py): readings | every:K |
+                                     # levels:a,b | events | A+B. Coarser grids are flagged subsets of the answer
+                                     # key (on_grid), scored against the same truth
+    policy_grid: str = "readings"    # where the HISTORICAL policy (and the random share) decided: same syntax;
+                                     # propensities are 0 off this grid
 
 
 class Settings:

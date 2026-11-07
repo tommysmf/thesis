@@ -141,8 +141,17 @@ def best_path(kpi):
     return k1, int(np.argmax(kpi[k1])), v[k1]
 
 
+def _only_readings(settings):
+    """Decision grids (presbench/grid.py) are not supported for two linked decisions yet."""
+    for knob in ("grid", "policy_grid"):
+        if str(getattr(settings, knob, "readings")).strip() not in ("", "readings"):
+            raise NotImplementedError(f"{knob}={getattr(settings, knob)!r}: decision grids are only supported by the "
+                                      "single-decision core so far (twostage.py decides at every reading)")
+
+
 def generate(adapter, cases, settings):
     """Generate all cases. Returns (generated cases as dicts, tables as DataFrames)."""
+    _only_readings(settings)
     rng = np.random.default_rng(settings.seed + 1)
     splits = split_cases(cases, settings)
     policies = adapter.policy(cases, settings.params)
@@ -257,6 +266,7 @@ class TwoStageOnlineEnv:
         self.outcome = adapter.outcome(settings.params)
         self.rng = np.random.default_rng(settings.seed + 2 if seed is None else seed)
         self._caches = {}
+        _only_readings(settings)
 
     def reset(self, case_index=None):
         if case_index is None:

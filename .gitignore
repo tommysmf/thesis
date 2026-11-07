@@ -25,3 +25,5 @@ datasets/smart-factory/raw/
 # Screened and rejected datasets (raw downloads)
 datasets/digital-twin/raw/
 datasets/pcr-lab/raw/
+# Raw batch distillation data (~470 MB tabular subset of 86 GB zip): Zenodo record 17395544
+datasets/batch-distillation/raw/

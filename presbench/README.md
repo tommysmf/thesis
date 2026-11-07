@@ -35,12 +35,18 @@ python validate.py --adapter cotton_candy --data ../datasets/cotton-candy/proces
 python demo.py     --adapter cotton_candy --data ../datasets/cotton-candy/processed
 python tests/test_core.py                                                    # core, on synthetic data
 python tests/test_twostage.py                                                # two-decision core, synthetic data
+python tests/test_grid.py                                                    # decision grids, synthetic data
+python granularity.py --adapter cotton_candy_stop --data ../datasets/cotton-candy/processed   # what each decision grid costs
 python tests/test_core.py cotton_candy ../datasets/cotton-candy/processed    # core, on an adapter
 python adapters/cotton_candy/test_adapter.py ../datasets/cotton-candy/processed
 ```
 
 Options: `--scenario NAME` (named settings defined by the adapter) and `--set key=value` (any core or adapter
 knob, for example `--set delta=0` for a randomized log or `--set resamples_per_case=1` for one case per real case).
+
+**Decision grids** (single-decision core): `--set grid=every:10` (where a method may decide) and
+`--set policy_grid=levels:60,70` (where the historical policy decided). Specs: `readings` (default), `every:K`,
+`levels:a,b`, `events`, and unions with `+`. See [docs/CORE.md](docs/CORE.md#decision-grids-gridpy).
 
 ## Layout
 

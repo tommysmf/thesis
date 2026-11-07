@@ -17,6 +17,7 @@ import pandas as pd
 
 from adapters import get_adapter
 from presbench import make_settings, generate
+from generate import parse_value
 
 WAIT_FRACTIONS = [0, 0.05, 0.1, 0.2, 0.3, 0.45, 0.65, 10]   # bins as fractions of the median window length
 
@@ -45,7 +46,7 @@ def main():
     ap.add_argument("--data", required=True)
     ap.add_argument("--set", action="append", default=[], metavar="KEY=VALUE")
     args = ap.parse_args()
-    over = {k: float(v) for k, v in (kv.split("=", 1) for kv in args.set)}
+    over = {k: parse_value(v) for k, v in (kv.split("=", 1) for kv in args.set)}
     A = get_adapter(args.adapter)
     sig, unit = A.signal_name, A.signal_unit
 

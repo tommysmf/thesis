@@ -99,6 +99,8 @@ KPI includes a cost (for example of waiting).
 | `resamples_per_case` | 20 | Generated cases per real case. They share the real signal and attributes, so a method sees the same case at several decision points; use 1 for strictly independent cases |
 | `test_share` | 0.3 | Share of real cases in the test split |
 | `seed` | 0 | Random seed (split, draws) |
+| `grid` | `readings` | Where a **method** may decide (see [Decision grids](#decision-grids-gridpy)). Coarser grids add `on_grid` flags and best-on-grid columns; the data itself is unchanged |
+| `policy_grid` | `readings` | Where the **historical policy** (and the random share) decided. Propensities are 0 off this grid |
 
 Adapter knobs (policy and outcome) are defined by each adapter's `Params`. `make_settings(adapter, scenario,
 **overrides)` combines both, and on the command line `--set key=value` works for either.
@@ -229,3 +231,27 @@ both stages: no truth in the observed files, observed outcome = answer key at th
 and matches the sampling, propensities depend on observables only, the split is by real case, decision points
 follow the signal and the stream stops at intervention 2 (and equals the real signal up to intervention 1), and
 the online mode agrees with the generator. `tests/toy_twostage.py` is the smallest two-stage adapter.
+
+## Decision grids (`grid.py`)
+
+The research question compares deciding at every sensor reading with deciding only at coarser moments, such as events. A **decision grid** is the subset of a case's decision points where a decision may be taken. The answer key always covers every reading, so all grids are scored against the same truth.
+
+| Spec | Grid points |
+|---|---|
+| `readings` | every reading in the window (default; the original behaviour) |
+| `every:K` | the first reading at or after t_open + j·K s, j = 0, 1, … (a fixed schedule) |
+| `levels:a,b,…` | the first reading at which the signal reaches each level (in `signal_direction`); a derived threshold event, logged as `<signal> reached <level>` |
+| `events` | the first reading at or after each real event inside the window, from the adapter's optional `window_events(case)` (DataFrame `activity`, `t`); logged |
+| `A+B` | union, e.g. `levels:60,70+every:30` |
+
+Every grid contains the first and the last decision point: the window opening, and the forced intervention. Grids are causal: a reading's membership depends only on data up to that reading.
+
+Two knobs use grids, and they are independent:
+- **`grid`** (the method's grid) adds `on_grid` to `answer_key.csv` and `decision_points.csv`, and adds `n_grid_points`, `best_point_grid`, `expected_y_best_grid`, `grid_loss` (best at every reading minus best on the grid) and their `_observable` versions to `case_truth.csv`. The generated data is otherwise identical to the default.
+- **`policy_grid`** (when the historical decision-maker acted) restricts the historical policy and the random share to the grid: P(k) = δ·π_policy(k | grid points) + (1 − δ)/n_grid on the grid, 0 elsewhere. A policy sees only the grid's points, so a threshold rule fires at the first grid point past its threshold and a timer at the first grid point after its delay.
+
+Events derived by either grid are written to `event_log.csv` up to the intervention. With both knobs at `readings` the output is byte-identical to the core without grids (checked on all cotton candy adapters).
+
+`OnlineEnv` steps through the method grid only, but `obs["history"]` still returns every reading since the previous step. A coarse-grid method therefore *knows* as much as a fine-grid one; only *when* it may act differs. `obs["events"]` lists the grid's events at the current point, and `info["regret_grid"]` is measured against the best point on the grid.
+
+Not yet supported by `twostage.py`: it raises an error when either knob is set. Tests: `tests/test_grid.py`. Experiment: `granularity.py` (oracle and best simple rules per grid).

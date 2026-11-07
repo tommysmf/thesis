@@ -8,6 +8,7 @@ Core (this package, the same for every dataset):
   config.py      core knobs + adapter knobs
   generator.py   generate the benchmark and write observed/ and truth/
   online.py      step-by-step environment
+  grid.py        decision grids: where a method / the historical policy may decide (grid, policy_grid knobs)
   validation.py  generic checks and baselines
   twostage.py    two linked decisions per case (contract, generator, online mode); see docs/CORE.md
 
@@ -18,3 +19,4 @@ from .adapter import Adapter, AdapterParams
 from .config import CoreConfig, Settings, make_settings
 from .generator import generate, write
 from .online import OnlineEnv
+from .grid import Grid

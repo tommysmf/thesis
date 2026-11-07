@@ -23,6 +23,8 @@ import json
 import numpy as np
 import pandas as pd
 
+from .grid import Grid, subset
+
 # nodes and weights to average over the hidden factor u ~ N(0, 1)
 U_NODES, U_WEIGHTS = np.polynomial.hermite_e.hermegauss(9)
 U_WEIGHTS = U_WEIGHTS / U_WEIGHTS.sum()
@@ -47,16 +49,31 @@ def draw_case(settings, rng):
     return dict(hidden=float(rng.normal()), u_arm=rng.random(), noise=float(rng.normal(0.0, settings.noise_sd)))
 
 
-def build_case(case, rep, settings, rng, split, policy, outcome):
-    """One generated case: the historical decision, propensities and the outcome of every decision point."""
+def build_case(case, rep, settings, rng, split, policy, outcome, adapter=None):
+    """One generated case: the historical decision, propensities and the outcome of every decision point.
+    The historical policy and the random share decide on settings.policy_grid (needs `adapter` unless it is the
+    default 'readings'); propensities are 0 off that grid. With settings.grid not 'readings', the case also gets
+    `on_grid` (bool per decision point) and `grid_events` (derived events, see presbench/grid.py)."""
     d = draw_case(settings, rng)
     dp = case.decision_points()
     n = len(dp)
+    pgrid, mgrid = Grid(getattr(settings, "policy_grid", "readings")), Grid(getattr(settings, "grid", "readings"))
+    sub = pgrid.select(adapter, case, dp)
+    dps = dp if len(sub) == n else subset(dp, sub)
     if d["u_arm"] < settings.delta:
-        arm, setting, k = policy.sample(case, dp, d["hidden"], rng)
+        arm, setting, ks = policy.sample(case, dps, d["hidden"], rng)
+        k = int(sub[ks])
     else:
-        arm, setting, k = "random", np.nan, int(rng.integers(n))
-    pi = settings.delta * policy.distribution(case, dp) + (1 - settings.delta) / n
+        arm, setting, k = "random", np.nan, int(sub[rng.integers(len(sub))])
+    pi = np.zeros(n)
+    pi[sub] = settings.delta * policy.distribution(case, dps) + (1 - settings.delta) / len(sub)
+    on_grid = None
+    if not mgrid.is_finest:
+        on_grid = np.zeros(n, dtype=bool)
+        on_grid[mgrid.select(adapter, case, dp)] = True
+    events = pd.concat([g.events(adapter, case, dp) for g in (mgrid, pgrid) if not g.is_finest] or
+                       [pd.DataFrame(columns=["activity", "t", "point"])], ignore_index=True)
+    events = events.drop_duplicates(["activity", "t"]).sort_values(["t", "activity"]).reset_index(drop=True)
     measure, kpi = outcome.expected(case, dp, d["hidden"])
     if outcome.uses_hidden:     # expected KPI knowing only what a method can see
         kpi_obs = sum(w * outcome.expected(case, dp, u)[1] for u, w in zip(U_NODES, U_WEIGHTS))
@@ -64,7 +81,8 @@ def build_case(case, rep, settings, rng, split, policy, outcome):
         kpi_obs = kpi
     return dict(case_id=f"{case.case_id}-{rep:03d}", case=case, rep=rep, split=split, dp=dp, pi=pi, arm=arm,
                 setting=setting, hidden=d["hidden"], k=k, measure=measure, kpi=kpi, kpi_obs=kpi_obs,
-                truth_info=outcome.truth_info(case, d["hidden"]), noise=d["noise"])
+                truth_info=outcome.truth_info(case, d["hidden"]), noise=d["noise"], on_grid=on_grid,
+                policy_points=sub, grid_events=events)
 
 
 def generate(adapter, cases, settings):
@@ -74,7 +92,7 @@ def generate(adapter, cases, settings):
     splits = split_cases(cases, settings)
     policy = adapter.policy(cases, settings.params)
     outcome = adapter.outcome(settings.params)
-    generated = [build_case(c, rep, settings, rng, splits[c.case_id], policy, outcome)
+    generated = [build_case(c, rep, settings, rng, splits[c.case_id], policy, outcome, adapter)
                  for c in cases for rep in range(settings.resamples_per_case)]
     return generated, tables(adapter, generated)
 
@@ -97,24 +115,45 @@ def tables(adapter, generated):
         case_rows.append(dict(case_id=g["case_id"], real_case_id=c.case_id, split=g["split"], group=c.group,
                               **c.attributes, t_open=c.t_open, start_point=k, t_start=t[k],
                               **{f"{sig}_at_start": dp.signal[k], out: measured, "y": y}))
+        on = g.get("on_grid")                      # None: the method grid is every reading (no extra columns)
         for j in range(k + 1):
-            dp_rows.append({"case_id": g["case_id"], "point": j, "t": t[j], sig: dp.signal[j], "started": int(j == k)})
+            row = {"case_id": g["case_id"], "point": j, "t": t[j], sig: dp.signal[j], "started": int(j == k)}
+            if on is not None:
+                row["on_grid"] = int(on[j])
+            dp_rows.append(row)
         best = int(np.argmax(g["kpi"]))
         best_obs = int(np.argmax(g["kpi_obs"]))
         for j in range(len(t)):
-            key_rows.append({"case_id": g["case_id"], "point": j, "t": t[j], sig: dp.signal[j],
-                             "p_start_here": g["pi"][j], f"expected_{out}": g["measure"][j],
-                             "expected_y": g["kpi"][j], "expected_y_observable": g["kpi_obs"][j],
-                             "y_if_start": g["kpi"][j] + g["noise"], "is_best": int(j == best)})
+            row = {"case_id": g["case_id"], "point": j, "t": t[j], sig: dp.signal[j],
+                   "p_start_here": g["pi"][j], f"expected_{out}": g["measure"][j],
+                   "expected_y": g["kpi"][j], "expected_y_observable": g["kpi_obs"][j],
+                   "y_if_start": g["kpi"][j] + g["noise"], "is_best": int(j == best)}
+            if on is not None:
+                row["on_grid"] = int(on[j])
+            key_rows.append(row)
+        grid_truth = {}
+        if on is not None:                         # best decision a method on the grid could take
+            pts = np.nonzero(on)[0]
+            bg = int(pts[np.argmax(g["kpi"][pts])])
+            bgo = int(pts[np.argmax(g["kpi_obs"][pts])])
+            grid_truth = dict(n_grid_points=len(pts), best_point_grid=bg, expected_y_best_grid=g["kpi"][bg],
+                              grid_loss=g["kpi"][best] - g["kpi"][bg], best_point_grid_observable=bgo,
+                              expected_y_best_grid_observable=g["kpi"][bgo])
         truth_rows.append(dict(case_id=g["case_id"], arm=g["arm"], setting=g["setting"], hidden=g["hidden"],
                                **g["truth_info"], best_point=best, t_best=t[best], **{f"{sig}_best": dp.signal[best]},
                                expected_y_best=g["kpi"][best], expected_y_historical=g["kpi"][k],
                                regret=g["kpi"][best] - g["kpi"][k], best_point_observable=best_obs,
                                expected_y_best_observable=g["kpi"][best_obs],
-                               expected_y_policy_average=float(np.dot(g["pi"], g["kpi"])), noise=g["noise"]))
+                               expected_y_policy_average=float(np.dot(g["pi"], g["kpi"])), noise=g["noise"],
+                               **grid_truth))
         for _, e in c.events.iterrows():
             log_rows.append({"case_id": g["case_id"], "t": e.t, "timestamp": base + pd.Timedelta(seconds=e.t),
                              "activity": e.activity, out: np.nan})
+        ev = g.get("grid_events")                  # derived / window events, up to the intervention
+        if ev is not None and len(ev):
+            for _, e in ev[ev.t <= t[k] + 1e-9].iterrows():
+                log_rows.append({"case_id": g["case_id"], "t": e.t, "timestamp": base + pd.Timedelta(seconds=e.t),
+                                 "activity": e.activity, out: np.nan})
         log_rows.append({"case_id": g["case_id"], "t": t[k], "timestamp": base + pd.Timedelta(seconds=t[k]),
                          "activity": adapter.intervention_activity, out: np.nan})
         t_fin = t[k] + adapter.outcome_delay
