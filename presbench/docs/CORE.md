@@ -255,3 +255,17 @@ Events derived by either grid are written to `event_log.csv` up to the intervent
 `OnlineEnv` steps through the method grid only, but `obs["history"]` still returns every reading since the previous step. A coarse-grid method therefore *knows* as much as a fine-grid one; only *when* it may act differs. `obs["events"]` lists the grid's events at the current point, and `info["regret_grid"]` is measured against the best point on the grid.
 
 Not yet supported by `twostage.py`: it raises an error when either knob is set. Tests: `tests/test_grid.py`. Experiment: `granularity.py` (oracle and best simple rules per grid).
+
+## Learnability experiment (`learning.py`, `learnability.py`)
+
+`learnability.py` asks how well policies **learned from the observed log** do on each decision grid. It generates one benchmark per grid, with `grid = policy_grid = G`; all of them share the real cases, the split and the hidden draws. It then trains five learners on the training log and grades them on the test cases with the answer key.
+
+The learners (`presbench/learning.py`) see only observed data plus the known logging propensities:
+- naive delay
+- IPW delay and IPW threshold (tuned with self-normalised importance weighting)
+- DM threshold (a ridge regression of y on causal features, thresholded)
+- FQI (fitted value iteration for optimal stopping on the transitions observed before each historical decision)
+
+Features use only readings up to the decision time. `--train-fracs` varies the data budget.
+
+Tests: `tests/test_learning.py`. First results: `../reports/learnability_first_results.md`.

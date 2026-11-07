@@ -1,4 +1,4 @@
-# Design sketch: a stream-based benchmark generator (status: proposal, 2026-11-07)
+# Design sketch: a stream-based benchmark generator (status: steps 1-4 built, 2026-11-07)
 
 **Goal:** build a semi-synthetic PresPM benchmark from *any* dense sensor dataset with a case structure, even one without an event log. The real sensor streams are kept. Everything else is specified, written down, and can be swapped: the events, the actions and their effect, the outcome, and the historical policy. Cotton candy becomes one instance among several.
 
@@ -133,6 +133,32 @@ Porting `cotton_candy_stop` first is a good acceptance test: the composed versio
 
 ## Suggested order of work
 1. ✅ **Done (2026-11-07):** decision grids on the existing core, as the knobs `grid` and `policy_grid` (`presbench/grid.py`; specs `readings`, `every:K`, `levels:a,b`, `events`, `A+B`), plus `granularity.py` and `tests/test_grid.py`. First result: `granularity_report_cotton_candy_stop.md`.
-2. `presbench/stream/` with `EventRules` and the Truncate/FirstOrder/Impulse responses; port `cotton_candy_stop` as the acceptance test.
-3. A second dataset, which now only needs a `StreamSource`, rules and a response; choose it on stream quality, case structure, and whether a credible response model exists.
-4. Several actions per case through an extended online environment.
+2. ✅ **Done (2026-11-07):** `presbench/stream/` (`case.py`, `events.py`, `response.py`, `outcome.py`, `compose.py`).
+   - **Event rules:** `Threshold`, `PhaseMachine`, `ChangePoint` (online CUSUM), `Periodic`, `Recorded`.
+   - **Responses:** `Truncate`, `FirstOrder`, `Impulse`, `Saturating`, `Combined`, with state-dependent gains.
+   - **Glue:** `StreamOutcome` plus a bridge to the core's `Outcome`, and `ComposedAdapter`.
+   - **Acceptance test passed:** `adapters/cotton_candy_stop_composed` gives the *exactly* identical six tables as `cotton_candy_stop`, in the realistic and the hidden-confounding scenario.
+   - **Example of a response that changes the stream:** `tests/toy_stream.py` (a booster, `FirstOrder` with a gain that depends on the state).
+   - **Tests:** `tests/test_stream.py` covers checklist points 1 to 3 (Δ = 0 before the action, the factual stream unchanged, causal rules, the same events before the action in every counterfactual).
+   - **Implementation notes:**
+     - Log rules (events before the window) and window rules (used by `grid=events`) are separate.
+     - Point queries and integrals on a truncated stream interpolate across the end time, but never look past it.
+     - Counterfactuals are built once per real case.
+     - The outcome is evaluated point by point, which makes the hidden-confounding scenario about 4× slower than the hand-written adapter. A vectorised hook can come later if needed.
+3. ✅ **Done (2026-11-07):** second dataset `adapters/sbr_aeration`, the Eawag SBR wastewater data (Zenodo 3248962, CC0, 109 usable cycles, readings every 10 s). Decision: **when to end aeration**.
+   - Truncate response, so no model of the stream is needed.
+   - Outcome: effluent ammonium = the *real* lab value + rate × the time cut before the *real* hindsight pH "ammonium valley". The marker separates the real outcomes clearly: median 0.2 against 4.7 mg/L, p = 1e-9. The rate itself is not identifiable from these data, so it is *chosen* (0.2 mg/L/min) and swept.
+   - Policies: the real fixed timer, other timer settings, and a pH valley controller.
+   - Events inside the window: 10-minute operator checks, pH change points, DO above 2 mg/L.
+   - Reports: `validation_report_sbr_aeration.md`, `granularity_report_sbr_aeration.md`.
+   - Result: unlike cotton candy, **coarse grids cost almost nothing here** (a 10-minute check loses 0.004). Nitrification takes about an hour, against readings every 10 s. Meanwhile, the best simple rules miss 0.38 against the best possible, because the valley is a *rise from a running minimum* that no single-reading rule sees. So the value of granularity depends on the process time scale, and the learning problem depends on the features used.
+4. ✅ **Done (2026-11-07):** several actions per case, in `presbench/stream/multi.py`.
+   - `Action`: a name, a response, whether it ends the case, how often it can be used, and a cost.
+   - `MultiActionEnv`: a simulator on the decision grid. Responses of several actions add up. After each action the event rules are re-run on the changed stream; because they are causal, they only need to run once per action.
+   - `rollout` / `evaluate`: the true value of any policy, from rollouts.
+   - `generate_log` (`generate.py --multi`): an observed log of a step-wise behaviour policy, with each step's full action distribution logged. The default behaviour is `RandomTiming`; an adapter can define its own `behaviour()`.
+   - `offpolicy_value`: trajectory-wise importance sampling, self-normalised by default.
+   - Example: `tests/toy_multi.py` (a booster that changes the stream, plus a finish action).
+   - Tests: `tests/test_multi.py`. They cover that responses add up; that observations never depend on future actions; that events are recomputed after an action; that a single-action adapter reproduces the core's answer key exactly (on SBR); that logged propensities are calibrated; and that importance sampling moves towards the truth.
+   - Lesson: with fine grids and many steps, overlap for deterministic target policies is tiny (15 of 4,200 trajectories). Coarser grids help, which ties the off-policy side of learning to the granularity research question.
+

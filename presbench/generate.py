@@ -4,6 +4,8 @@
     python generate.py --adapter cotton_candy --data ... --out output/cc_hidden --scenario hidden-confounding
     python generate.py --adapter cotton_candy --data ... --out output/cc_random --set delta=0
     python generate.py --adapter cotton_candy_joint --data ... --out output/cc_joint   # start and stop together
+    python generate.py --adapter sbr_aeration --data ../datasets/sbr-eawag/raw/data_for_BSQ --out output/sbr
+    python generate.py --adapter <stream adapter> --data ... --out ... --multi       # several actions per case
 
 Every --set key=value overrides one knob: a core knob (presbench/config.py) or an adapter knob (its Params).
 """
@@ -31,6 +33,8 @@ def main():
     ap.add_argument("--out", required=True, help="output folder (observed/ and truth/ are created inside)")
     ap.add_argument("--scenario", default="realistic", help="named setting defined by the adapter")
     ap.add_argument("--set", action="append", default=[], metavar="KEY=VALUE", help="override a knob")
+    ap.add_argument("--multi", action="store_true", help="several actions per case: roll out the adapter's "
+                    "behaviour policy and write an observed log with step propensities (presbench/stream/multi.py)")
     args = ap.parse_args()
 
     adapter = get_adapter(args.adapter)
@@ -38,7 +42,11 @@ def main():
     settings = make_settings(adapter, args.scenario, **overrides)
     t0 = time.time()
     cases = adapter.load(args.data)
-    if isinstance(adapter, twostage.TwoStageAdapter):     # two linked decisions per case
+    if args.multi:                                       # several actions per case (stream adapters)
+        from presbench.stream import generate_log, write_log
+        tables = generate_log(adapter, cases, settings)
+        write_log(tables, args.out)
+    elif isinstance(adapter, twostage.TwoStageAdapter):     # two linked decisions per case
         _, tables = twostage.generate(adapter, cases, settings)
         twostage.write(tables, settings, adapter, args.out)
     else:
