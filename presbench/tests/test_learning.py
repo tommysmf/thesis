@@ -10,7 +10,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, "tests"))
 from presbench import make_settings, generate  # noqa: E402
-from presbench.learning import (case_features, log_cases, learn_all, true_value, snips, DelayPolicy,  # noqa: E402
+from presbench.learning import (case_features, stream_features, log_cases, learn_all, true_value, snips, DelayPolicy,  # noqa: E402
                                 ThresholdPolicy, LEARNERS)
 import toy_adapter  # noqa: E402
 
@@ -32,6 +32,7 @@ def test_features_are_causal():
         cut = type(c)(**{**c.__dict__, "times": c.times[c.times <= dp.t[k]], "signal": c.signal[c.times <= dp.t[k]]})
         part = case_features(cut, dp.t[:k + 1], ["wear"])
         assert np.allclose(full[:k + 1], part)
+        assert np.allclose(stream_features(c, dp.t)[:k + 1], stream_features(cut, dp.t[:k + 1]))
 
 
 def test_log_cases_use_only_the_grid_and_observed_values():

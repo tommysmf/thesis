@@ -48,7 +48,7 @@ def run(A, cases, grids, seeds, fracs, over, scenario):
                 rng = np.random.default_rng(1000 + seed)
                 keep = set(rng.permutation(real_train)[:max(2, int(round(frac * len(real_train))))].tolist())
                 train = [lc for lc in train_all if lc.real_id in keep]
-                pols = learn_all(train, A.signal_direction)
+                pols = learn_all(train, A.signal_direction, seed)
                 rows.append(dict(base, frac=frac, n_train=len(train),
                                  **{name: true_value(p, test) for name, p in pols.items()}))
     return pd.DataFrame(rows)

@@ -19,9 +19,18 @@ Learners (each returns a Policy: features of a case's grid points -> the first p
   fqi              fitted value iteration for optimal stopping: Q_stop = the direct-method model; the value of
                    continuing C(x_j) is regressed on max(Q_stop, C)(x_{j+1}) over the transitions seen before each
                    case's historical decision (backward induction until it converges); act when Q_stop >= C
+  gbm_threshold    as dm_threshold, but Q_stop is a gradient-boosted tree ensemble
+  lsm_gbm          optimal stopping with gradient-boosted trees for Q_stop and the continuation value, with
+                   path-wise targets (Longstaff & Schwartz 2001) and policy iteration; see lsm_gbm
+
+Linear learners use the expanded hand-made features. The tree learners use the raw (unexpanded) hand-made features plus
+`stream_features`: differences to the readings 1, 2, 4, 8 and 16 readings back and the spread of the last 8 readings,
+so a tree model can find patterns in the recent raw stream that the hand-made features miss.
 """
 from dataclasses import dataclass
 import numpy as np
+
+from sklearn.ensemble import HistGradientBoostingRegressor
 
 SLOPE_WINDOW = 60.0
 
@@ -45,6 +54,26 @@ def case_features(case, t_points, attrs, slope_window=SLOPE_WINDOW):
     a = [float(case.attributes.get(k, 0.0) if np.isfinite(case.attributes.get(k, np.nan)) else 0.0) for k in attrs]
     base = np.column_stack([s, t_rel, slope, rise, fall] + [np.full(len(s), ai) for ai in a])
     return base
+
+
+LAGS = (1, 2, 4, 8, 16)
+
+
+def stream_features(case, t_points, lags=LAGS, spread=8):
+    """Causal raw-stream features at each time in t_points: s - s[lag readings back] and the std of the last
+    `spread` readings (readings since the window opened)."""
+    x, v = np.asarray(case.times, float), np.asarray(case.signal, float)
+    inwin = x >= case.t_open - 1e-9
+    xw, vw = x[inwin], v[inwin]
+    idx = np.clip(np.searchsorted(xw, t_points, side="right") - 1, 0, len(xw) - 1)
+    s = vw[idx]
+    cols = [s - vw[np.maximum(idx - L, 0)] for L in lags]
+    c1, c2 = np.concatenate([[0.0], np.cumsum(vw)]), np.concatenate([[0.0], np.cumsum(vw ** 2)])
+    lo = np.maximum(idx + 1 - spread, 0)
+    n = idx + 1 - lo
+    m = (c1[idx + 1] - c1[lo]) / n
+    cols.append(np.sqrt(np.maximum((c2[idx + 1] - c2[lo]) / n - m ** 2, 0.0)))
+    return np.column_stack(cols)
 
 
 def expand(raw, n_attr):
@@ -82,7 +111,8 @@ class LogCase:
     split: str
     t: np.ndarray            # grid point times
     signal: np.ndarray       # signal at the grid points
-    X: np.ndarray            # expanded features at the grid points (unscaled)
+    X: np.ndarray            # expanded features at the grid points (unscaled; linear learners)
+    F: np.ndarray            # raw hand-made + raw-stream features at the grid points (tree learners)
     j_obs: int               # grid index of the historical decision
     y: float                 # observed KPI (with noise)
     p_obs: float             # logging propensity of the chosen point (known behaviour policy)
@@ -100,12 +130,12 @@ def log_cases(adapter, generated, grid_of):
         key = (c.case_id, len(idx), int(idx[-1]))
         if key not in cache:
             raw = case_features(c, dp.t[idx], attrs)
-            cache[key] = expand(raw, len(attrs))
+            cache[key] = (expand(raw, len(attrs)), np.hstack([raw, stream_features(c, dp.t[idx])]))
         pos = np.nonzero(idx == g["k"])[0]
         if not len(pos):
             raise ValueError("historical decision off the method grid: generate with policy_grid = grid")
         out.append(LogCase(real_id=c.case_id, split=g["split"], t=dp.t_rel[idx], signal=dp.signal[idx],
-                           X=cache[key], j_obs=int(pos[0]), y=float(g["kpi"][g["k"]] + g["noise"]),
+                           X=cache[key][0], F=cache[key][1], j_obs=int(pos[0]), y=float(g["kpi"][g["k"]] + g["noise"]),
                            p_obs=float(g["pi"][g["k"]]), kpi_true=g["kpi"][idx]))
     return out
 
@@ -246,9 +276,122 @@ def fqi(train, lam=1e-2, max_iter=500, tol=1e-4):
     return StoppingPolicy(sc, ws, wc, "FQI")
 
 
-LEARNERS = ["naive delay", "IPW delay", "IPW threshold", "DM threshold", "FQI"]
+# ---------------------------------------------------------------------------------------------------------------
+# Tree-ensemble learners
+GBM_PARAMS = dict(max_iter=150, learning_rate=0.05, max_leaf_nodes=15, min_samples_leaf=20, l2_regularization=1.0,
+                  early_stopping=False)
 
 
-def learn_all(train, direction):
+def gbm(X, y, seed=0):
+    return HistGradientBoostingRegressor(random_state=seed, **GBM_PARAMS).fit(X, y)
+
+
+class _Cached(Policy):
+    """A policy whose per-case scores come from a model, cached per case (threshold tuning reuses them)."""
+
+    def __init__(self, name, cache=None):
+        self.name = name
+        self._cache = {} if cache is None else cache
+
+    def _scores(self, lc):
+        hit = self._cache.get(id(lc))
+        if hit is None or hit[0] is not lc:
+            hit = (lc, self.compute(lc))
+            self._cache[id(lc)] = hit
+        return hit[1]
+
+
+class ModelScorePolicy(_Cached):
+    """Act at the first point where the model's predicted stop value >= tau."""
+
+    def __init__(self, model, tau=-np.inf, name="model score", cache=None):
+        super().__init__(name, cache)
+        self.model, self.tau = model, tau
+
+    def compute(self, lc):
+        return self.model.predict(lc.F)
+
+    def point(self, lc):
+        return first_true(self._scores(lc) >= self.tau)
+
+
+class ModelStoppingPolicy(_Cached):
+    """Act at the first point where the stop model >= the continuation model (the last point always acts)."""
+
+    def __init__(self, stop, cont, name="LSM-GBM", advantage=False):
+        super().__init__(name)
+        self.stop, self.cont, self.advantage = stop, cont, advantage
+
+    def compute(self, lc):
+        if self.cont is None:
+            return np.zeros(len(lc.F))
+        if self.advantage:                       # cont models D = C - Q_stop: stop where D <= 0
+            return -self.cont.predict(lc.F)
+        return self.stop.predict(lc.F) - self.cont.predict(lc.F)
+
+    def point(self, lc):
+        return first_true(self._scores(lc) >= 0)
+
+
+def fit_stop_gbm(train, seed=0):
+    return gbm(np.array([lc.F[lc.j_obs] for lc in train]), np.array([lc.y for lc in train]), seed)
+
+
+def gbm_threshold(train, seed=0, n=60):
+    model = fit_stop_gbm(train, seed)
+    cache = {}
+    pred = np.concatenate([ModelScorePolicy(model, cache=cache)._scores(lc) for lc in train])
+    cands = [ModelScorePolicy(model, float(v), "GBM threshold", cache)
+             for v in np.unique(np.percentile(pred, np.linspace(0, 100, n)))]
+    return ModelScorePolicy(model, _best(cands, train).tau, "GBM threshold")
+
+
+def lsm_gbm(train, seed=0, n_iter=8, max_rows=60000, advantage=False):
+    """Optimal stopping with gradient-boosted trees, Longstaff-Schwartz style (path-wise targets, policy iteration).
+
+    Q_stop is a tree model of y on the features at the logged decision. The continuation value C(x_j) is regressed on
+    the value along the REST OF THE OBSERVED PATH under the current rule: Q_stop at the first later point (up to the
+    historical decision) where the rule stops, or max(Q_stop, C) at the historical decision if it has not stopped by
+    then. Unlike one-step FQI, information travels along the whole path in each iteration, so the number of
+    iterations does not grow with the number of grid points (one-step FQI with 30 iterations on SBR at every reading,
+    591 points, saw only ~5 min ahead and stopped too early in 58% of test cases). Targets use Q_stop values, never
+    a max over estimates at every step, which also limits the upward bias of FQI.
+
+    advantage=True fits D = C - Q_stop instead of C (stop where D <= 0)."""
+    stop = fit_stop_gbm(train, seed)
+    paths = [lc for lc in train if lc.j_obs >= 1]
+    if not paths:
+        return ModelStoppingPolicy(stop, None, "LSM-GBM")
+    q = [stop.predict(lc.F[:lc.j_obs + 1]) for lc in paths]
+    is_last = [lc.j_obs == len(lc.t) - 1 for lc in paths]
+    F0 = np.vstack([lc.F[:lc.j_obs] for lc in paths])
+    rows = np.arange(len(F0))
+    if len(F0) > max_rows:
+        rows = np.sort(np.random.default_rng(seed).choice(len(F0), max_rows, replace=False))
+    q0 = np.concatenate([qi[:-1] for qi in q])
+    c = [np.full(len(qi), -np.inf) for qi in q]          # first pass: continue everywhere, value at the end
+    cont = None
+    for _ in range(n_iter):
+        targets = []
+        for qi, ci, last in zip(q, c, is_last):
+            n = len(qi)
+            val = np.empty(n)
+            val[-1] = qi[-1] if last or not np.isfinite(ci[-1]) else max(qi[-1], ci[-1])
+            stops = qi >= ci
+            for k in range(n - 2, -1, -1):
+                val[k] = qi[k] if stops[k] else val[k + 1]
+            targets.append(val[1:])                      # target for x_j is the path value from j+1 on
+        target = np.concatenate(targets)
+        cont = gbm(F0[rows], (target - q0)[rows] if advantage else target[rows], seed)
+        pred = [cont.predict(lc.F[:lc.j_obs + 1]) for lc in paths]
+        c = [pi + qi if advantage else pi for pi, qi in zip(pred, q)]
+    return ModelStoppingPolicy(stop, cont, "LSM-GBM", advantage=advantage)
+
+
+LEARNERS = ["naive delay", "IPW delay", "IPW threshold", "DM threshold", "FQI", "GBM threshold", "LSM-GBM"]
+
+
+def learn_all(train, direction, seed=0):
     return {"naive delay": naive_delay(train), "IPW delay": ipw_delay(train),
-            "IPW threshold": ipw_threshold(train, direction), "DM threshold": dm_threshold(train), "FQI": fqi(train)}
+            "IPW threshold": ipw_threshold(train, direction), "DM threshold": dm_threshold(train), "FQI": fqi(train),
+            "GBM threshold": gbm_threshold(train, seed), "LSM-GBM": lsm_gbm(train, seed)}
